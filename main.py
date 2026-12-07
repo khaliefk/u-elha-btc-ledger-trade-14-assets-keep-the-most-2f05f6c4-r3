@@ -151,6 +151,15 @@ def _after_fee(x):
     return x * 9970 // 10000
 
 
+def _vol_adjustment(vol):
+    """Sizing multiplier from one asset's volatility: a calmer asset
+    is bought a little larger, a jumpier one a little smaller,
+    clamped so neither effect can dominate the budget split."""
+    if vol <= 0:
+        return 1.0
+    return min(VADJ_HI, max(VADJ_LO, VOL_REF / vol))
+
+
 class Series:
     """Price history and readings for one asset."""
 
@@ -512,24 +521,16 @@ class Bot:
         being starved by the ones decided before it in the step."""
         rank = self._rank(asset)
         share = ALLOC_SHARES[min(rank, len(ALLOC_SHARES)) - 1]
-        vadj = 1.0
-        if series.vol > 0:
-            vadj = min(VADJ_HI, max(VADJ_LO, VOL_REF / series.vol))
-        pct = EXP_CAP * 100 * share * vadj
+        pct = EXP_CAP * 100 * share * _vol_adjustment(series.vol)
         if spread is not None:
             pct += STRENGTH * max(0.0, spread - THETA) * 100
         return max(20, min(90, round(pct)))
 
-    def _buy(self, pos, series, cd, equity, pct, forced=False,
-             add=False, spread=None):
-        if equity <= 0 or self._committed() / equity >= EXP_CAP:
-            return HOLD
-        # Bound the fills this bot cannot see yet (see the header
-        # note): pending orders from the last step settle at this
-        # step's opens, some of them after this line in the step
-        # order. Assume holdings come in 1% of pending notional
-        # higher and sell proceeds 2% lower, and shrink the buy
-        # until it still clears.
+    def _pending_bounds(self, cd):
+        """Split open orders into the three amounts the buy bound
+        needs: buys from the last step still settling at this step's
+        opens, the marked value of sells settling the same way, and
+        buys already decided on this very step."""
         pend_buy = 0
         pend_sell_val = 0
         waiting = 0
@@ -544,6 +545,19 @@ class Bot:
                 pend_buy += amount
             else:
                 pend_sell_val += _value(amount, self.latest[name])
+        return pend_buy, pend_sell_val, waiting
+
+    def _buy(self, pos, series, cd, equity, pct, forced=False,
+             add=False, spread=None):
+        if equity <= 0 or self._committed() / equity >= EXP_CAP:
+            return HOLD
+        # Bound the fills this bot cannot see yet (see the header
+        # note): pending orders from the last step settle at this
+        # step's opens, some of them after this line in the step
+        # order. Assume holdings come in 1% of pending notional
+        # higher and sell proceeds 2% lower, and shrink the buy
+        # until it still clears.
+        pend_buy, pend_sell_val, waiting = self._pending_bounds(cd)
         equity_hi = equity + (pend_buy + pend_sell_val) * 10 // 1000
         btc_lo = self.btc - pend_buy + pend_sell_val * 980 // 1000
         room = btc_lo - waiting
